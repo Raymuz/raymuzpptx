@@ -1,0 +1,18 @@
+{
+  "version": "M1_IEEE_PUBLISHER_VERIFIED_METADATA_1",
+  "description": "Additive, manually verified metadata ledger. Never modifies source manuscript references.",
+  "verified_references": [
+    {
+      "title": "Enhancing Teaching-Learning Effectiveness by Creating Online Interactive Instructional Modules for Fundamental Concepts of Physics and Mathematics",
+      "authors": ["M. Moradi", "L. Liu", "C. Luchies", "M. M. Patterson", "B. Darban"],
+      "journal_short": "Educ. Sci.",
+      "volume": "8",
+      "issue": "3",
+      "article_number": "109",
+      "year": "2018",
+      "doi": "10.3390/educsci8030109",
+      "publisher_url": "https://www.mdpi.com/2227-7102/8/3/109",
+      "source_match_phrases": ["Moradi M", "Liu L", "Luchies C", "Enhancing Teaching-Learning Effectiveness", "Fundamental Concepts of Physics and Mathematics", "2018"]
+    }
+  ]
+}
