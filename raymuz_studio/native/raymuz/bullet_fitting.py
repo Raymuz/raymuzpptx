@@ -100,9 +100,12 @@ def fit_bullets_to_slides(slides, max_chars=MAX_CHARS, max_rows=MAX_ROWS, academ
                                  'reason':'ADAPTIVE_COMPLETE_CLAIM_PAGINATION',
                                  'parts':len(chunks),'review_required':True})
             continue
+        if slide.get('source_sentence_rows'):
+            result.append(slide);continue
         fragments=[];sources=[]
         for idx,bullet in enumerate(original_bullets):
-            pieces=split_long_bullet(bullet,max_chars=max_chars)
+            from .r9_flow import pieces as split_claim
+            pieces=split_claim(bullet,max(340,max_chars))
             if len(pieces)>1:
                 warnings.append({'slide_title':slide.get('title',''),
                                  'bullet_index':idx+1,

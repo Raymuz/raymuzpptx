@@ -56,6 +56,9 @@ def build_presentation(input_file,output_root,request,school_rule_file=None,logo
         template_dest=upload/('university_template'+template.suffix.lower());shutil.copy2(template,template_dest)
         req['template_path']=prepare_empty_template(template_dest,upload)
     profile=apply_school_rules(req,rules)
+    # A structured institutional rule explicitly requiring all source exhibits
+    # inside the deck takes precedence over external evidence packaging.
+    profile['institution_exhibit_slides_required']=bool(rules.get('include_all_exhibits') is True)
     # Verified school/publisher policy file wins over the manual cover-number choice.
     if rules.get('cover_number_policy'):
         accepted=('Start at 1 on cover',
@@ -71,10 +74,21 @@ def build_presentation(input_file,output_root,request,school_rule_file=None,logo
     profile['school_rules_metadata']=school_meta
     profile['kind']=profile['kind']
     overrides=profile.get('design_overrides',{})
-    report=orchestrate(manuscript,job_dir,profile=profile,theme_id=theme_id,theme_overrides=overrides or None)
+    # Explicit manuscript-processing consent; existing backend secret is reused.
+    plan_provider = None
+    if profile.get('r9_gpt_bullets_enabled'):
+        from .r9_gpt_bullets import copyedit_plan
+        plan_provider = copyedit_plan
+    report=orchestrate(manuscript,job_dir,profile=profile,theme_id=theme_id,
+                       plan_provider=plan_provider,theme_overrides=overrides or None)
     pptx_path=report['render']['pptx_path']
     from .presentation_customization import finalize_presentation
     customization_audit=finalize_presentation(pptx_path,profile)
+    from .r6_color_typography import finish as r6_finish_color_typography
+    color_audit=r6_finish_color_typography(
+        pptx_path, profile.get('slide_background_color','#10224E'),
+        profile.get('body_font','Theme default'), profile.get('heading_font','Theme default'))
+    customization_audit['background_and_typography']=color_audit
     report['design_customization']=customization_audit
     structural=preflight_pptx(pptx_path)
     if not structural['ooxml_integrity_pass']:
@@ -90,15 +104,17 @@ def build_presentation(input_file,output_root,request,school_rule_file=None,logo
             'design_overrides':profile.get('design_overrides',{}),
             'institution_master_used':bool(profile.get('template_path')),'requested_target_slides':profile.get('target_slides'),
             'actual_slides':count,'minutes':profile['minutes'],'q_and_a_minutes':profile['q_and_a_minutes'],
-            'slide_limit_policy':profile.get('slide_limit_policy','hard'),
+            'slide_limit_policy':profile.get('slide_limit_policy','hard'),'resolved_max_slides':profile['max_slides'],
             'preferred_max_slides':profile.get('preferred_max_slides',profile['max_slides']),
             'school_guidelines':school_meta,'tool_registry_version':report['tool_registry_version'],
-            'content_plan':report['content'],'coverage':report['coverage'],
+            'content_plan':report['content'],'model_execution':report.get('model_execution',{}),'coverage':report['coverage'],
             'planning_warnings':report.get('planning_warnings',[]),
             'speaker_note_audit':report['render'].get('speaker_note_audit',{}),
             'publication_style':profile.get('citation_style','source-as-is'),
             'citation_authority':profile.get('citation_authority','institution'),
             'citation_manifest':report['render'].get('citation_manifest',{}),
+            'source_evidence_zip':report.get('source_evidence_archive'),
+            'evidence_packaging':report.get('evidence_packaging',{}),
             'source_exhibit_captions':report['render'].get('figure_table_source_citations',{}),
             'source_extraction_warnings':report.get('source_extraction_warnings',[]),
             'academic_quality':report.get('academic_quality'),
@@ -106,7 +122,7 @@ def build_presentation(input_file,output_root,request,school_rule_file=None,logo
             'unverified_institution_rules':True,'ready_to_submit':False,
             'review_needed':['Source figures and extracted tables','Institution official requirements',
                              'Slide typography and visual layout','Accuracy of all academic claims'],
-            'runtime':{'pdf_converter':pdf_capability(),'ai_generation':False}}
+            'runtime':{'pdf_converter':pdf_capability(),'ai_generation':bool(report.get('model_execution',{}).get('real_api_verified',False))}}
     if result.get('academic_quality'):
         result['review_needed'].extend(result['academic_quality'].get('academic_quality_holds',[]))
     if result.get('citation_manifest',{}).get('issues'):

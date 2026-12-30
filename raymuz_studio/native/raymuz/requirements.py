@@ -20,6 +20,14 @@ PAPER_TYPES = {
     'Seminar Presentation': {'kind': 'seminar', 'description': 'Teaching / academic seminar'},
     'Academic Report': {'kind': 'report', 'description': 'School / faculty report'},
     'Custom Academic Type': {'kind': 'custom', 'description': 'User-defined section sequence'},
+    'Business Review': {'kind': 'business', 'description': 'Quarterly or annual business performance review'},
+    'Business Presentation': {'kind': 'business', 'description': 'Business and management presentation'},
+    'Executive Briefing': {'kind': 'executive', 'description': 'Executive decision briefing'},
+    'Training Workshop': {'kind': 'training', 'description': 'Training and instructional presentation'},
+    'Lecture Presentation': {'kind': 'lecture', 'description': 'Lecture or teaching presentation'},
+    'Sales Presentation': {'kind': 'sales', 'description': 'Sales and customer presentation'},
+    'Investor Presentation': {'kind': 'investor', 'description': 'Investor and funding presentation'},
+    'Project Status Report': {'kind': 'project_status', 'description': 'Project delivery report'},
 }
 ALLOWED_RULES = {
     'institution', 'program', 'department', 'min_slides', 'max_slides',
@@ -34,6 +42,8 @@ OPTIONAL_SETTINGS = {'author', 'supervisor', 'degree', 'course', 'date', 'langua
                      'logo_on_every_slide'}
 ASPECT_RATIOS = {'16:9', '4:3'}
 
+G8_SUPPORTED_CITATION_STYLES = ('source-as-is', 'IEEE', 'APA 7th', 'MLA 9th', 'Chicago', 'Harvard', 'Vancouver', 'AMA')
+
 class RulesConflict(ValueError):
     """A requested slide plan would violate higher-priority organization rules."""
 
@@ -44,6 +54,21 @@ def _integer(v, name, lo, hi):
     try: n=int(v)
     except (ValueError, TypeError):raise RulesConflict(f'{name} must be a whole number')
     if not lo <= n <= hi:raise RulesConflict(f'{name} must be between {lo} and {hi}')
+    return n
+
+
+def _unbounded_slide_number(v, name):
+    """Validate an explicit slide count, without an arbitrary 400-slide ceiling."""
+    if isinstance(v, bool) or v is None:
+        raise RulesConflict(f'{name} must be a positive whole number')
+    if isinstance(v, float) and not v.is_integer():
+        raise RulesConflict(f'{name} must be a positive whole number')
+    try:
+        n = int(v)
+    except (TypeError, ValueError, OverflowError):
+        raise RulesConflict(f'{name} must be a positive whole number')
+    if n < 1:
+        raise RulesConflict(f'{name} must be a positive whole number')
     return n
 
 
@@ -82,12 +107,12 @@ def load_school_rules(path=None):
         if k in raw and (not isinstance(raw[k],list) or not all(isinstance(x,str) for x in raw[k])):
             raise RulesConflict(f'{k} must be a list of strings')
     for k in ('min_slides','max_slides','max_minutes','min_minutes'):
-        if k in raw:raw[k]=_integer(raw[k],k,1,400 if 'slides' in k else 600)
+        if k in raw:raw[k]=(_unbounded_slide_number(raw[k],k) if 'slides' in k else _integer(raw[k],k,1,600))
     if 'aspect_ratio' in raw and raw['aspect_ratio'] not in ASPECT_RATIOS:raise RulesConflict('aspect_ratio must be 16:9 or 4:3')
     for k in ('include_all_exhibits','appendix_exempt_from_limit','require_references','require_logo',
               'include_references','cite_tables','cite_figures'):
         if k in raw and not isinstance(raw[k],bool):raise RulesConflict(f'{k} must be true or false')
-    if 'citation_style' in raw and raw['citation_style'] != 'IEEE':
+    if 'citation_style' in raw and raw['citation_style'] not in G8_SUPPORTED_CITATION_STYLES:
         raise RulesConflict('This release supports IEEE only; the institution requires a different style. HOLD rather than mislabel.')
     if 'citation_authority' in raw and raw['citation_authority'] != 'institution':
         raise RulesConflict('Institutional citation authority must be institution')
@@ -107,9 +132,9 @@ def apply_school_rules(request:dict[str,Any], institution_rules:dict|None=None):
     if result['paper_type'] not in PAPER_TYPES:raise RulesConflict('Choose a supported paper type')
     result['kind']=PAPER_TYPES[result['paper_type']]['kind']
     result['minutes']=_integer(user.get('minutes',15),'minutes',1,600)
-    result['max_slides']=_integer(user.get('max_slides',18),'max_slides',1,400)
+    result['max_slides']=_unbounded_slide_number(user.get('max_slides',400),'max_slides')
     target=user.get('target_slides')
-    result['target_slides']=_integer(target,'target_slides',1,400) if target not in (None,'') else None
+    result['target_slides']=_unbounded_slide_number(target,'target_slides') if target not in (None,'') else None
     result['q_and_a_minutes']=_integer(user.get('q_and_a_minutes',0),'q_and_a_minutes',0,300)
     if result['q_and_a_minutes']>=result['minutes']:raise RulesConflict('Q&A duration must be shorter than total duration')
     result['exact_slide_count']=bool(user.get('exact_slide_count',False))
@@ -119,10 +144,12 @@ def apply_school_rules(request:dict[str,Any], institution_rules:dict|None=None):
     # or expressly mandatory limit. Neither source material nor slide quality is
     # sacrificed simply to hit an advisory number.
     result['quality_first']=bool(user.get('quality_first',False))
-    result['strict_slide_limit']=bool(user.get('strict_slide_limit',not result['quality_first']))
+    result['strict_slide_limit']=bool(user.get('strict_slide_limit',False))
+    # Adaptive means no physical slide ceiling. Only explicit strict/exact
+    # choices or a supplied structured institutional maximum are hard limits.
     result['slide_limit_policy']='hard' if (
         rules.get('max_slides') is not None or result['exact_slide_count']
-        or not result['quality_first'] or result['strict_slide_limit']
+        or result['strict_slide_limit']
     ) else 'advisory'
     result['preferred_max_slides']=int(result['max_slides'])
     result['quality_first_warnings']=[]
@@ -172,7 +199,7 @@ def apply_school_rules(request:dict[str,Any], institution_rules:dict|None=None):
         result['custom_sections']=sections
     # Institution-supplied structured citation rules take priority over user choices.
     user_style=str(user.get('citation_style') or 'source-as-is')
-    if user_style not in ('IEEE','source-as-is'):
+    if user_style not in G8_SUPPORTED_CITATION_STYLES:
         raise RulesConflict('Unsupported citation style: '+user_style)
     result['citation_style']=rules.get('citation_style',user_style)
     result['citation_authority']='institution'

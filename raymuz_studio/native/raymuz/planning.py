@@ -7,6 +7,13 @@ from .core import build_rule_plan, best_sections, split_sentences, normalize_spa
 from .requirements import RulesConflict
 
 EXTRA_KINDS={
+ 'business': ['Executive Summary', 'Business Context', 'Performance', 'Market Analysis', 'Risks', 'Recommendations', 'Next Steps'],
+ 'executive': ['Executive Summary', 'Context', 'Key Findings', 'Risks', 'Recommendations', 'Decision', 'Next Steps'],
+ 'training': ['Learning Objectives', 'Introduction', 'Core Concepts', 'Examples', 'Practice', 'Knowledge Check', 'Summary'],
+ 'lecture': ['Learning Objectives', 'Overview', 'Core Concepts', 'Examples', 'Discussion', 'Summary'],
+ 'sales': ['Customer Problem', 'Solution', 'Benefits', 'Evidence', 'Implementation', 'Next Steps'],
+ 'investor': ['Business Overview', 'Market Opportunity', 'Product', 'Business Model', 'Traction', 'Risks', 'Financial Outlook', 'Funding Request'],
+ 'project_status': ['Project Overview', 'Objectives', 'Progress', 'Milestones', 'Risks', 'Decisions', 'Next Steps'],
  'conference':['Introduction','Research problem','Research approach','Results','Discussion','Contribution','Conclusion'],
  'capstone':['Introduction','Problem','Requirements','Design','Implementation','Testing','Results','Conclusion'],
  'literature_review':['Introduction','Research problem','Literature / gap','Methodology','Results','Discussion','Research gap','Conclusion'],
@@ -18,11 +25,26 @@ def _make_plan_for_topics(doc,profile,topics):
     """Match requested topics against document headings. Missing topics stay missing."""
     slides=[];missing=[];seen=set();selection_audit=[]
     for topic in topics:
-        sources=best_sections(doc,topic)
+        if isinstance(topic,dict):
+            display_title=str(topic.get('title') or '').strip()
+            linked=topic.get('sources',[])
+            lookup={}
+            for section in doc.get('sections',[]):
+                lookup.setdefault(normalize_space(section.get('heading','')).casefold(), section)
+            sources=[lookup[normalize_space(name).casefold()] for name in linked if normalize_space(name).casefold() in lookup]
+            if len(sources)!=len(linked):
+                raise RulesConflict('APPROVED_OUTLINE_SOURCE_MISSING: '+display_title)
+            topic=display_title
+        else:
+            sources=best_sections(doc,topic)
         bullets=[];citations=[]
-        if profile.get('academic_quality_mode'):
-            from .academic_relevance import select_academic_evidence
-            selected, ledger = select_academic_evidence(topic,sources,seen,limit=4)
+        if profile.get('academic_quality_mode') or profile.get('r9_approved_sections'):
+            if profile.get('r9_approved_sections'):
+                from .r9_outline import narrative_evidence
+                selected, ledger = narrative_evidence(topic,sources,seen,limit=4)
+            else:
+                from .academic_relevance import select_academic_evidence
+                selected, ledger = select_academic_evidence(topic,sources,seen,limit=4)
             selection_audit.append(ledger)
             for item in selected:
                 from .narration_quality import display_source_excerpt
@@ -41,7 +63,7 @@ def _make_plan_for_topics(doc,profile,topics):
                     citations.append({'section':source['heading'],'page':source.get('page'),'exact_excerpt':sentence})
         if bullets:
             slides.append({'title':topic,'layout':'bullets','bullets':bullets,'citations':citations,
-                           'speaker_notes':'','academic_quality_evidence':bool(profile.get('academic_quality_mode'))})
+                           'speaker_notes':'','academic_quality_evidence':bool(profile.get('academic_quality_mode') or profile.get('r9_approved_sections'))})
         else: missing.append(topic)
     return {'schema_version':'1.0','document_id':doc['document_id'],'requirements':profile,
             'academic_evidence_selection_audit':selection_audit,
@@ -105,19 +127,22 @@ def fit_plan_to_slides(plan, doc,profile):
     content=result['slides']
     exhibit_budget=estimated_exhibit_slides(doc,profile,content)
     app=exhibit_budget['extra_slides']
+    if profile.get('r43_budget'):
+        from .r9_budget import select
+        result['slides']=content=select(content,profile,app)
     # Linked table continuation pages always count; optional exemption affects
     # ONLY appendix pages, never in-place table continuation slides.
     counted_app=exhibit_budget['linked_table_continuations'] + (
         0 if profile.get('appendix_exempt_from_limit',False)
         else exhibit_budget['appendix_slides'])
-    advisory=profile.get('slide_limit_policy')=='advisory' and profile.get('quality_first')
-    # An advisory limit must not force removal of source-backed tables, near-illegible
-    # typography, or cross-topic merging. Institutional/exact limits remain hard.
-    ceiling=400 if advisory else int(profile['max_slides'])
-    max_content=ceiling-1-counted_app
-    if max_content<0:
-        raise RulesConflict(f'Too many source exhibits ({app}) for the permitted presentation size; no data removed.')
-    target=profile.get('target_slides')
+    advisory=profile.get('slide_limit_policy')=='advisory'
+    # No physical slide cap in adaptive mode. The source exhibit inventory,
+    # original captions, table cells and references remain authoritative.
+    # Explicit mandatory or institutional caps still fail closed.
+    max_content=None if advisory else int(profile['max_slides'])-1-counted_app
+    if max_content is not None and max_content<0:
+        raise RulesConflict(f'Too many source exhibits ({app}) for the explicit mandatory presentation size; no data removed.')
+    target=None if profile.get('r9_approved_sections') else profile.get('target_slides')
     if target and not (advisory and not profile.get('exact_slide_count')):
         desired=max(0,int(target)-1-app)  # Target refers to PHYSICAL slides including appendix.
         if desired>max_content and not profile.get('appendix_exempt_from_limit',False):
@@ -142,7 +167,7 @@ def fit_plan_to_slides(plan, doc,profile):
                         if len(sl.get('bullets',[]))>=min_bullets and 'reference' not in sl['title'].lower()]
             if not candidates:break
             _,i=min(candidates); parts=_split(content[i]);content[i:i+1]=list(parts)
-    while len(content)>max_content:
+    while max_content is not None and len(content)>max_content:
         candidates=[]
         for i in range(len(content)-1):
             merged=content[i].get('bullets',[])+content[i+1].get('bullets',[])
@@ -150,8 +175,75 @@ def fit_plan_to_slides(plan, doc,profile):
             if len(merged)<=6 and max((len(x) for x in merged),default=0)<=205:candidates.append((len(merged),i))
         if not candidates:raise RulesConflict(f'{len(content)+1+counted_app} source-supported slides required, but maximum is {profile["max_slides"]}. Increase cap, approve a different appendix policy, or revise content.')
         _,i=min(candidates);content[i:i+2]=[_combine(content[i],content[i+1])]
+    # R6_EDITORIAL_CONSERVATIVE_SPARSE_COMPACTION
+    # Avoid a lone bullet on a mostly empty content slide where a neighboring
+    # source-supported text slide can accommodate it. Preserve all exact
+    # citation excerpts and both section names. This is NOT invented filler.
+    i=0
+    while i < len(content) and not profile.get('r9_approved_sections') and not profile.get('complete_source_mode'):
+        current=content[i]
+        if (len(current.get('bullets',[])) != 1
+            or current.get('layout') not in ('bullets',None)
+            or current.get('exhibit_id')
+            or 'reference' in str(current.get('title','')).lower()):
+            i+=1
+            continue
+        # Prefer the following section; otherwise use the preceding section.
+        neighbors=[i+1,i-1]
+        merged=False
+        for j in neighbors:
+            if not 0 <= j < len(content):
+                continue
+            other=content[j]
+            # R6_MAJOR_SECTION_BOUNDARY: protect independent thesis/article
+            # chapters even when the preceding slide contains only one claim.
+            def _major_chapter(slide):
+                name=str(slide.get('title') or '').strip().lower()
+                for label,terms in {
+                    'introduction': ('introduction','background'),
+                    'problem': ('research problem','problem statement'),
+                    'objectives': ('objectives','research questions'),
+                    'literature': ('literature','research gap'),
+                    'methodology': ('methodology','research approach','methods'),
+                    'results': ('results','findings','evaluation'),
+                    'discussion': ('discussion','interpretation'),
+                    'conclusion': ('conclusion','recommendations'),
+                }.items():
+                    if name in terms:return label
+                return None
+            major_a=_major_chapter(current)
+            major_b=_major_chapter(other)
+            if major_a and major_b and major_a != major_b:
+                continue
+            if (other.get('layout') not in ('bullets',None)
+                or other.get('exhibit_id')
+                or 'reference' in str(other.get('title','')).lower()):
+                continue
+            combined_bullets=(current.get('bullets',[])+other.get('bullets',[]))
+            if not (2 <= len(combined_bullets) <= 5):
+                continue
+            if sum(len(str(x)) for x in combined_bullets)>530:
+                continue
+            lo,hi=sorted((i,j))
+            content[lo:hi+1]=[_combine(content[lo],content[hi])]
+            result.setdefault('planning_warnings',[]).append(
+                'Related source sections with a sparse one-bullet layout were '
+                'combined without dropping their original evidence.')
+            i=max(0,lo-1)
+            merged=True
+            break
+        if not merged:
+            # Do not invent missing research statements to force a bullet count.
+            result.setdefault('planning_warnings',[]).append(
+                'A one-bullet slide remains because the manuscript did not '
+                'provide a compatible, readable neighboring evidence section.')
+            i+=1
     actual_physical=1+len(content)+app
-    if profile.get('exact_slide_count',False) and target and actual_physical!=target:
+    if (not profile.get('r43_budget') and profile.get('r9_approved_sections') and profile.get('exact_slide_count')
+        and profile.get('strict_slide_limit') and profile.get('target_slides')
+        and actual_physical != int(profile['target_slides'])):
+        raise RulesConflict('Approved narrative does not match the mandatory exact slide count; revise the outline or slide policy.')
+    if profile.get('exact_slide_count',False) and profile.get('strict_slide_limit',False) and target and actual_physical!=target:
         raise RulesConflict(f'Cannot achieve exactly {target} physical slides with the selected evidence and appendix policy: projected {actual_physical}. Choose the concise 25-slide preset for a preferred target, or choose complete source-evidence mode. Exact compliance requires a generated and inspected {target}-slide presentation.')
     if target and actual_physical!=target:
         result.setdefault('planning_warnings',[]).append(f'Requested approximately {target} slides; generated {actual_physical} source-supported slides including appendix.')
@@ -161,12 +253,17 @@ def fit_plan_to_slides(plan, doc,profile):
             'all original source exhibits retained without squeezing research content.'
         )
     result.setdefault('planning_warnings',[]).extend(profile.get('quality_first_warnings',[]))
-    missing=set(result.get('missing_sections',[]))
-    for required in profile.get('required_sections',[]):
+    # Do not treat None, empty strings, or literal 'None' as headings.
+    missing={str(x).strip() for x in result.get('missing_sections',[])
+             if x is not None and str(x).strip() and str(x).strip().lower()!='none'}
+    for required in (profile.get('required_sections') or []):
+        if required is None or not str(required).strip() or str(required).strip().lower()=='none':
+            continue
+        required=str(required).strip()
         if not any(required.lower() in s['title'].lower() for s in content):missing.add(required)
     result['missing_sections']=list(sorted(missing))
-    if profile.get('required_sections') and any(req in missing for req in profile['required_sections']):
-        missing_required=[req for req in profile['required_sections'] if req in missing]
+    if any(str(req).strip() in missing for req in (profile.get('required_sections') or []) if req is not None):
+        missing_required=[str(req).strip() for req in (profile.get('required_sections') or []) if req is not None and str(req).strip() in missing]
         mandatory=set(profile.get('institution_required_sections',[]))
         if not profile.get('quality_first') or any(req in mandatory for req in missing_required):
             raise RulesConflict('Required institutional section not present in document: '+', '.join(missing_required))
@@ -180,7 +277,7 @@ def fit_plan_to_slides(plan, doc,profile):
     from .speaker_notes import narrate_slide, note_audit
     for slide in content:
         slide['estimated_minutes']=round(per,2)
-        slide['speaker_notes']=narrate_slide(slide,doc,max_words=min(420,max(100,int(per*145))))
+        slide['speaker_notes']=slide.get('complete_source_notes') or narrate_slide(slide,doc,max_words=min(420,max(100,int(per*145))))
     # After slide split/merge, recompute IEEE markers from *actual* slide content.
     # Do not carry a marker onto an adjacent slide whose text never cited it.
     if profile.get('citation_style')=='IEEE':
@@ -199,12 +296,33 @@ def fit_plan_to_slides(plan, doc,profile):
                            'content_slide_minutes':round(per,2), 'appendix_default_minutes':0}
     result['estimated_physical_slides']=actual_physical
     result['table_exhibit_budget']=exhibit_budget
+    # R6_SOURCE_TO_SLIDE_OUTLINE: no paraphrase, no fabricated claims.
+    result['source_to_slide_outline']=[
+        {'slide':i+2,'title':str(s.get('title') or ''),
+         'bullet_count':len(s.get('bullets') or []),
+         'source_sections':list(dict.fromkeys(str(c.get('section') or '')
+             for c in (s.get('citations') or []) if c.get('section'))),
+         'source_pages':list(dict.fromkeys(c.get('page')
+             for c in (s.get('citations') or []) if c.get('page') is not None))}
+        for i,s in enumerate(content)]
+    result['source_section_headings']=[str(s.get('heading') or '')
+        for s in (doc.get('sections') or []) if str(s.get('heading') or '').strip()]
+    result['unrepresented_source_headings']=[heading for heading in result['source_section_headings']
+        if heading not in {section for item in result['source_to_slide_outline']
+                           for section in item['source_sections']}]
+    # Unrepresented headings are review evidence, not a blanket rejection:
+    # many source subsections are intentionally omitted from an oral defense.
     return result
 
 def _references_from_source(doc):
+    from .r7_g8_reference_bridge import recovered_reference_items
+    g8_source_records = recovered_reference_items(doc)
+    if g8_source_records:
+        return g8_source_records
     refs=[]
     for src in doc.get('sections',[]):
-        if 'reference' not in src['heading'].lower() and 'bibliograph' not in src['heading'].lower():continue
+        from .r9_outline import is_reference_heading
+        if not is_reference_heading(src['heading']):continue
         for line in src['text'].splitlines():
             excerpt=normalize_space(line)
             if not excerpt:continue
@@ -219,18 +337,25 @@ def _append_reference_slides(plan,doc,profile):
         return prepare_ieee_plan(plan,doc,profile)
     if not profile.get('include_references',False):return plan
     ref_items=_references_from_source(doc)
-    if not ref_items:raise RulesConflict('References slide requested, but no references or bibliography section was detected. Do not invent citations.')
+    if not ref_items:
+        plan.setdefault('planning_warnings',[]).append('No source bibliography detected; references omitted rather than invented.')
+        return plan
     for start in range(0,len(ref_items),5):
         chosen=ref_items[start:start+5]
         plan['slides'].append({'title':'References' if start==0 else 'References (continued)',
-            'layout':'bullets','bullets':[x for x,_ in chosen],
+            'layout':'bullets','r9_reference_slide':True,'bullets':[x for x,_ in chosen],
             'citations':[{'section':s['heading'],'page':s.get('page'),'exact_excerpt':x} for x,s in chosen],
             'speaker_notes':''})
     return plan
 
 def plan_for_request(doc,profile):
     kind=profile.get('kind','thesis')
-    if kind=='custom':
+    if profile.get('complete_source_mode') or profile.get('r43_budget'):
+        from .r9_complete_integrity import complete_plan
+        plan=complete_plan(doc,profile)
+    elif profile.get('r9_approved_sections'):
+        plan=_make_plan_for_topics(doc,profile,profile['r9_approved_sections'])
+    elif kind=='custom':
         plan=_make_plan_for_topics(doc,profile,profile.get('custom_sections',[]))
     elif kind=='article' and profile.get('academic_quality_mode'):
         # The article preset previously bypassed the evidence selector because
@@ -241,5 +366,19 @@ def plan_for_request(doc,profile):
         plan=_make_plan_for_topics(doc,profile,EXTRA_KINDS[kind])
     else:
         plan=build_rule_plan(doc,profile)
+    if profile.get('r9_approved_sections') and plan.get('missing_sections'):
+        raise RulesConflict('APPROVED_OUTLINE_EVIDENCE_MISSING: '+', '.join(plan['missing_sections'])+' — update source or remove unsupported sections from the approved outline')
     plan=_append_reference_slides(plan,doc,profile)
     return fit_plan_to_slides(plan,doc,profile)
+
+# R6 SOURCE DEPTH — staged source-grounded expansion
+
+_r6_original_plan_for_request = plan_for_request
+
+def plan_for_request(doc,profile):
+    from .r6_source_depth import expand_grounded
+    accepted = _r6_original_plan_for_request(doc,profile)
+    if profile.get('r43_budget') or profile.get('complete_source_mode') or profile.get("r9_approved_sections"):
+        # Approved GPT/user narrative is authoritative; never append unrelated source slides.
+        return accepted
+    return expand_grounded(accepted,doc,profile)

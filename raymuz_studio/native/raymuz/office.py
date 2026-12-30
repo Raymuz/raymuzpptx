@@ -316,7 +316,7 @@ def _add_bullets(s,items,theme,x,y,w,h,academic=False):
     lines=[str(b).strip() for b in items if str(b).strip()]
     if not lines: raise ValueError('Content slide missing bullets')
     if len(lines)>6: raise ValueError('More than 6 bullets; split into additional slides')
-    if any(len(b)>(340 if academic else 205) for b in lines):
+    if any(len(b)>460 for b in lines):
         raise ValueError('Source claim cannot fit readable slide; editorial layout review required')
     row_height=h/len(lines)
     # Scale for 4:3 and longer text; avoid tiny 10–13 pt body text.
@@ -502,8 +502,6 @@ def render_office_deck(plan,doc,outfile,profile=None,theme_id='academic-classic'
         else:
             slides.append(item)
     slides,raymuz_bibliography_continuation_audit = _raymuz_paginate_reference_entries(slides)
-    if any(len(str(s.get('title','')))>120 for s in slides):
-        raise ValueError('Slide title too long for safe layout')
     exhibits=[]; emitted=set()
     if profile.get('include_all_exhibits', True):
         linked_ids = {s.get('exhibit_id') for s in original_slides}

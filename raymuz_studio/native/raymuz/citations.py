@@ -7,7 +7,7 @@ from __future__ import annotations
 import re
 from copy import deepcopy
 
-REF_HEADING = re.compile(r'^(references|reference list|bibliography|works cited|literature cited)(?:\s*\(.*\))?$', re.I)
+REF_HEADING = re.compile(r'^(?:\d+(?:\.\d+)*\.?\s+)?(references|reference list|bibliography|works cited|literature cited)(?:\s*\(.*\))?\s*:?$', re.I)
 REF_PREFIX = re.compile(r'^\s*(?:\[(\d+)\]|(\d+)[.)])\s*')
 NUM_CITATION = re.compile(r'(?<!\w)\[(\d{1,4})\](?!\w)')
 SAFE_DOI = re.compile(r'^10\.\d{4,9}/\S+$',re.I)
@@ -155,9 +155,22 @@ def prepare_ieee_plan(plan,doc,profile):
     plan=deepcopy(plan)
     references=source_bibliography(doc)
     if not references:
-        if profile.get('include_references'):
-            raise CitationConflict('IEEE reference slides requested but manuscript has no detected bibliography. Do not create sources.')
-        plan['citation_manifest']={'style':'IEEE','references':[],'issues':['NO_SOURCE_BIBLIOGRAPHY'],'external_citations_linked':0}
+        # Missing bibliography is a compliance warning, not a rendering failure.
+        # Never invent sources or place unverified IEEE reference slides.
+        message = ('No bibliography was detected in the uploaded manuscript; '
+                   'IEEE reference slides were omitted. Add source references '
+                   'and verify claim-to-source links before academic submission.')
+        issues = ['NO_SOURCE_BIBLIOGRAPHY', 'IEEE_REFERENCE_SLIDES_OMITTED']
+        plan['citation_manifest'] = {
+            'style': 'IEEE', 'references': [], 'issues': issues,
+            'external_citations_linked': 0, 'source_reference_count': 0,
+            'unlinked_source_reference_count': 0,
+            'source_documents_not_externally_verified': True,
+            'reference_slides_requested': bool(profile.get('include_references')),
+            'publication_ready': False,
+            'warning': message,
+        }
+        plan.setdefault('citation_warnings', []).append(message)
         return plan
     lookup={r['source_number']:r for r in references if r['source_number'] is not None}
     order=_appearance_order(plan)

@@ -106,7 +106,7 @@ def _bullet_pairs(slide):
 def _space_bullets(slide, gap_inches, body_font, body_size):
     from pptx.util import Inches,Pt
     pairs=_bullet_pairs(slide)
-    if len(pairs)<2:return 0
+    if not pairs:return 0
     pairs=sorted(pairs,key=lambda x:x[1].top)
     # Avoid moving bibliography and figures; only recognizable native bullet rows.
     gap=int(Inches(float(gap_inches)))
@@ -115,6 +115,7 @@ def _space_bullets(slide, gap_inches, body_font, body_size):
         _font(shape,body_font,body_size)
         for par in shape.text_frame.paragraphs:
             par.space_before=Pt(0);par.space_after=Pt(0)
+    if len(pairs)<2:return 0
     prev_marker,prev_shape=pairs[0]
     for marker,shape in pairs[1:]:
         previous_bottom=prev_shape.top+prev_shape.height
@@ -126,6 +127,28 @@ def _space_bullets(slide, gap_inches, body_font, body_size):
             marker.top-=move
             changed+=1
         prev_marker,prev_shape=marker,shape
+    return changed
+
+
+
+def _apply_table_font_family(slide, body_font):
+    """Match user-selected font family without shrinking or enlarging cells."""
+    if not body_font or body_font == 'Theme default':
+        return 0
+    changed = 0
+    for shape in slide.shapes:
+        if not shape.has_table:
+            continue
+        for row in shape.table.rows:
+            for cell in row.cells:
+                for paragraph in cell.text_frame.paragraphs:
+                    paragraph.font.name = body_font
+                    for run in paragraph.runs:
+                        if not run.text.strip():
+                            continue
+                        # Preserve original table font size and emphasis.
+                        run.font.name = body_font
+                        changed += 1
     return changed
 
 
@@ -153,22 +176,116 @@ def finalize_presentation(path,profile):
                     and shp.left>pres.slide_width-Inches(1.20)
                     and shp.top>pres.slide_height-Inches(.80)):
                     shp.text_frame.paragraphs[0].text=str(page-1)
+    table_runs_restyled=0
     changed=0
+    density_receipts=[]
     for slide in list(pres.slides)[1:]:
+        table_runs_restyled += _apply_table_font_family(slide, body_font)
         # Header is the prominent text box within the top 1.2 inches.
         candidates=[s for s in slide.shapes if s.has_text_frame and s.text.strip()
                     and s.top<Inches(1.15) and s.height>=Inches(.35)]
         if candidates:
             title=max(candidates,key=lambda s: len(s.text.strip()))
             _font(title,heading_font,title_size)
-        changed+=_space_bullets(slide,bullet_gap,body_font,body_size)
+        # R9: compact oversized content boxes, then respect user gap setting.
+        from .r9_bullet_density import compact_slide
+        from pptx.util import Pt
+        from .presentation_customization import _bullet_pairs
+        _r9_before = _bullet_pairs(slide)
+        for _marker, _text in _r9_before:
+            _font(_text,body_font,body_size)
+            for _paragraph in _text.text_frame.paragraphs:
+                _paragraph.space_before=Pt(0)
+                _paragraph.space_after=Pt(0)
+        _r9_receipt = compact_slide(slide, _r9_before, bullet_gap, body_size,
+                                    bottom_limit=pres.slide_height-Inches(.55))
+        changed += _r9_receipt['moved']
+        density_receipts.append(_r9_receipt)
     temp=original.with_name(original.stem+'.r6-inprogress.pptx')
     pres.save(str(temp))
     verified=Presentation(str(temp))
     assert len(verified.slides)==original_count
     import os
     os.replace(temp,original)
-    return {'version':'R6','slide_count':original_count,'bullet_rows_repositioned':changed,
+    return {'version':'R6','slide_count':original_count,'bullet_rows_repositioned':changed,'r9_density_receipts':density_receipts,'table_runs_font_family_restyled':table_runs_restyled,
             'heading_font':heading_font,'body_font':body_font,'heading_size_pt':title_size,
             'body_size_pt':body_size,'bullet_gap_inches':bullet_gap,
             **cover_info,'visual_review_required':True}
+
+
+# R6 APPROVED SPLIT-PHOTO COVER — editable native PPTX shapes, no generated art.
+def _cover(slide,profile,pres):
+    from pathlib import Path
+    from pptx.util import Inches,Pt
+    from pptx.dml.color import RGBColor
+    from pptx.enum.shapes import MSO_SHAPE
+    from pptx.enum.text import PP_ALIGN, MSO_AUTO_SIZE
+    from PIL import Image
+    W,H=pres.slide_width/914400,pres.slide_height/914400
+    # Preserve the authored source in the job; this removes only earlier cover
+    # rendering objects, which might otherwise overlap the user's photo/title.
+    for shp in list(slide.shapes):
+        shp._element.getparent().remove(shp._element)
+    navy=RGBColor(8,20,52);navy2=RGBColor(16,34,78);gold=RGBColor(239,195,119)
+    white=RGBColor(249,250,253);muted=RGBColor(218,224,238)
+    def rect(x,y,w,h,color):
+        s=slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(x),Inches(y),Inches(w),Inches(h))
+        s.fill.solid();s.fill.fore_color.rgb=color;s.line.fill.background()
+        return s
+    def txt(value,x,y,w,h,size,bold=False,color=None):
+        s=slide.shapes.add_textbox(Inches(x),Inches(y),Inches(w),Inches(h))
+        tf=s.text_frame;tf.clear();tf.word_wrap=True
+        tf.auto_size=MSO_AUTO_SIZE.TEXT_TO_FIT_SHAPE
+        p=tf.paragraphs[0];p.text=str(value or '');p.font.name='Aptos Display' if bold else 'Aptos'
+        p.font.size=Pt(size);p.font.bold=bold;p.font.color.rgb=color or white
+        return s
+    rect(0,0,W,H,navy)
+    rect(W*.38,0,W*.62,H,navy2)
+    # The image takes the left 38%; all important text lives strictly to its right.
+    photo=str(profile.get('cover_photo_path') or '').strip()
+    picture=False
+    if photo:
+        path=Path(photo)
+        if not path.is_file():raise FileNotFoundError(f'Presenter photo missing: {photo}')
+        with Image.open(path) as im: iw,ih=im.size
+        if min(iw,ih)<100:raise ValueError('Presenter photo resolution too low')
+        x,y,w,h=.18,.27,W*.38-.32,H-.54
+        pic=slide.shapes.add_picture(str(path),Inches(x),Inches(y),width=Inches(w),height=Inches(h))
+        img_ratio=iw/ih;box_ratio=w/h
+        if img_ratio>box_ratio:
+            crop=(1-box_ratio/img_ratio)/2;pic.crop_left=crop;pic.crop_right=crop
+        else:
+            crop=(1-img_ratio/box_ratio)/2;pic.crop_top=crop;pic.crop_bottom=crop
+        picture=True
+    else:
+        rect(.18,.27,W*.38-.32,H-.54,RGBColor(21,46,92))
+    # Gold visual rhythm; no text may intrude into the photo panel.
+    tx=W*.405;tw=W*.565
+    rect(tx,.38,.055,.48,gold)
+    inst=str(profile.get('institution') or 'Institution not specified')
+    dept=' · '.join(str(profile.get(k) or '').strip() for k in ('department','program') if profile.get(k))
+    txt(inst,tx+.20,.36,tw-.2,.42,max(13,min(21,22*W/13.333)),True)
+    if dept:txt(dept,tx+.20,.80,tw-.2,.48,12,False,muted)
+    title=str(profile.get('title') or 'Research presentation')
+    # 2–4 title lines depending on manuscript title length; scale typography down.
+    scale=0.82 if len(title)>100 else (0.94 if len(title)>65 else 1)
+    font=max(20,min(35,34*scale*W/13.333))
+    txt(title,tx,1.45,tw,2.42,font,True)
+    paper=str(profile.get('paper_type') or 'Research presentation')
+    sub=str(profile.get('cover_subtitle') or paper)
+    txt(sub,tx,4.00,tw,.57,20,False,muted)
+    rect(tx,4.70,tw,.035,gold)
+    author=str(profile.get('author') or 'Presenter not specified')
+    txt('PRESENTER',tx,5.02,tw,.26,11,False,gold)
+    txt(author,tx,5.34,tw,.52,20,True)
+    supervisor=str(profile.get('supervisor') or '').strip()
+    if supervisor:txt('Supervisor: '+supervisor,tx,5.89,tw,.37,12,False,muted)
+    date=str(profile.get('cover_date') or '').strip()
+    if date:txt(date,tx,H-.76,tw-.8,.30,11,False,muted)
+    policy=profile.get('cover_number_policy','Start at 1 on cover')
+    if policy=='Start at 1 on cover':txt('1',W-.56,H-.52,.30,.28,11,True,gold)
+    elif policy not in ('Cover unnumbered (institution/publisher requirement)','Use uploaded template numbering'):
+        raise ValueError('Unknown cover numbering policy')
+    return {'institution_first':True,'cover_number_policy':policy,'cover_photo_added':picture,
+        'cover_layout':'approved_navy_split_photo','photo_panel_fraction':.38,
+        'title_overlaps_photo':False}

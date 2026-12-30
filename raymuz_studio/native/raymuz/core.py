@@ -33,8 +33,8 @@ def safe_part(s: str, limit=100):
     return re.sub(r'[^a-zA-Z0-9_.-]+', '_', str(s))[:limit]
 
 def split_sentences(text: str):
-    pieces=re.split(r'(?<=[.!?])\s+(?=[A-Z0-9])', normalize_space(text))
-    return [p for p in pieces if len(p)>=24]
+    from .r9_flow import sentences
+    return [piece for line in str(text or '').splitlines() for piece in sentences(line) if len(piece)>=24]
 
 def extract_docx(path: str | Path, out_dir: Path) -> dict:
     from docx import Document
@@ -42,6 +42,7 @@ def extract_docx(path: str | Path, out_dir: Path) -> dict:
     doc=Document(str(path)); sections=[]; tables=[]; figures=[]; warnings=[]
     doc_title=normalize_space(doc.core_properties.title) or next((normalize_space(p.text) for p in doc.paragraphs if p.text.strip() and ((p.style.name or '').lower() in ('title','subtitle'))),'')
     current={'heading':'Introduction','text': [], 'page': None}
+    image_context={}; prior_caption=''; last_image_ids=[]
     def flush():
         if current['text']:
             sections.append({'heading':current['heading'], 'text':'\n'.join(current['text']), 'page':current['page']})
@@ -51,11 +52,23 @@ def extract_docx(path: str | Path, out_dir: Path) -> dict:
         iterator=list(doc.paragraphs)+list(doc.tables)
     for item in iterator:
         if hasattr(item,'style') and hasattr(item,'text'):
-            txt=item.text.strip()
+            from .r9_flow import inline
+            txt=inline(item).strip()
+            rids=[x.get(qn('r:embed')) for x in item._p.xpath('.//a:blip') if x.get(qn('r:embed'))]
+            if rids:
+                for rid in rids:
+                    image_context[rid]={'section':current['heading'],'caption':prior_caption if prior_caption.lower().startswith(('figure ','fig. ','chart ','image ')) else ''}
+                last_image_ids=rids
+            elif txt and last_image_ids and txt.lower().startswith(('figure ','fig. ','chart ','image ')):
+                for rid in last_image_ids:
+                    if not image_context[rid]['caption']:image_context[rid]['caption']=txt
+                last_image_ids=[]
+            elif txt:last_image_ids=[]
             if not txt: continue
+            prior_caption=txt
             style=(item.style.name or '').lower() if item.style else ''
             if style in ('title','subtitle') and normalize_space(txt)==doc_title:continue
-            if style.startswith('heading') or (len(txt)<100 and SECTION_PATTERN.match(txt)):
+            if ((style.startswith('heading') or style in ('apa1','apa2','apa3')) and len(txt)<145 and not ('......' in txt)) or (len(txt)<145 and SECTION_PATTERN.match(txt)) or (len(txt)<145 and re.match(r'^\d+(?:\.\d+){1,5}\s+[^\n]{3,125}$',txt) and not re.search(r'\.{5,}',txt)):
                 flush(); current={'heading':txt,'text':[], 'page': None}
             else: current['text'].append(txt)
         elif hasattr(item,'rows'):
@@ -66,8 +79,11 @@ def extract_docx(path: str | Path, out_dir: Path) -> dict:
                                'review_required': False})
     flush()
     media_dir=out_dir/'exhibits'; media_dir.mkdir(parents=True,exist_ok=True)
+    from .r9_flow import supplemental_tables,grouped_art
+    supplemental_tables(doc,tables)
+    grouped_art(doc,media_dir,figures,warnings)
     seen=set()
-    for rel in doc.part.rels.values():
+    for rid,rel in doc.part.rels.items():
         if not rel.reltype.endswith('/image'): continue
         part=rel.target_part; blob=part.blob
         checksum=hashlib.sha256(blob).hexdigest()
@@ -80,7 +96,7 @@ def extract_docx(path: str | Path, out_dir: Path) -> dict:
         f=media_dir/f'FIGURE_{len(figures)+1:03d}{suffix}'
         f.write_bytes(blob)
         figures.append({'id':f'FIGURE_{len(figures)+1:03d}', 'path':str(f),
-                        'page':None,'section':'Unresolved DOCX image location',
+                        'page':None,'section':image_context.get(rid,{}).get('section','Unresolved DOCX image location'), 'caption':image_context.get(rid,{}).get('caption',''),
                         'review_required':True,'source_sha256':checksum})
     return {'sections':sections,'tables':tables,'figures':figures,'warnings':warnings,'title':doc_title}
 

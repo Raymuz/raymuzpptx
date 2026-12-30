@@ -95,16 +95,33 @@ def orchestrate(input_file,workspace,profile=None,theme_id='academic-classic',di
             log.event('figure_selection','review',included=len(figure_audit['included_figure_ids']),
                       qa_only=len(figure_audit['qa_only_figure_ids']),
                       uncertain=len(figure_audit['unverified_figure_ids']))
+        from .r6_evidence_pack import prepare_presentation_evidence
+        doc,evidence_pack_audit=prepare_presentation_evidence(
+            source_doc,doc,profile,work,input_file)
+        log.event('source_evidence','pass',policy=evidence_pack_audit['policy'],
+                  source_tables=evidence_pack_audit['original_tables'],
+                  in_deck_tables=evidence_pack_audit['tables_in_deck'])
         plan,long_document_audit=process_full_manuscript(doc,requirements=profile)
         from .planning import plan_for_request
         plan=plan_for_request(doc,profile)
         log.event('full_document','pass',chunks=long_document_audit['chunks_processed'],source_characters=long_document_audit['source_characters'])
         log.event('academic_plan','baseline',content_slides=len(plan['slides']),missing=plan.get('missing_sections',[]))
+        (work/'output').mkdir(parents=True,exist_ok=True)
+        (work/'output'/'SOURCE_TO_SLIDE_OUTLINE.json').write_text(
+            json.dumps({'slides':plan.get('source_to_slide_outline',[]),
+                        'source_sections':plan.get('source_section_headings',[]),
+                        'unrepresented_source_headings':plan.get('unrepresented_source_headings',[]),
+                        'missing_requested_sections':plan.get('missing_sections',[])},
+                        indent=2,ensure_ascii=False),encoding='utf8')
         if plan_provider:
             candidate=plan_provider(doc,profile,ROLE_PROMPTS)
             checked=validate_plan(candidate,doc)
             if not checked.get('valid_schema_and_grounding'):raise ValueError('Unverified model plan refused: '+str(checked['defects'][:5]))
-            plan=candidate;log.event('academic_plan','model_accepted',verified=True)
+            plan=candidate
+            execution=plan.get('model_execution',{})
+            log.event('academic_plan','model_accepted',verified=True,
+                      real_api_verified=bool(execution.get('real_api_verified')),
+                      response_count=int(execution.get('verified_response_count',0)))
         for spec in diagram_specs or []:
             valid=validate_diagram(spec,document=doc,allow_illustrative=bool(profile.get('approve_illustrative_diagrams')))
             if not valid['valid']:raise ValueError('Diagram refused: '+str(valid['errors']))
@@ -135,8 +152,10 @@ def orchestrate(input_file,workspace,profile=None,theme_id='academic-classic',di
                 json.dumps(quality_report,indent=2,ensure_ascii=False),encoding='utf8')
             log.event('academic_quality','hold' if quality_report['academic_quality_holds'] else 'review',
                       issues=quality_report['academic_quality_holds'])
-        report={'run_id':request_hash,'input_sha256':source_sha,'tool_registry_version':'2.0','theme':theme_id,'content':checked,'coverage':coverage,'long_document_audit':long_document_audit,'render':rendered,'source_extraction_warnings':doc.get('warnings',[]),
+        report={'run_id':request_hash,'input_sha256':source_sha,'tool_registry_version':'2.0','theme':theme_id,'content':checked,'model_execution':plan.get('model_execution',{'requested':bool(plan_provider),'real_api_verified':False,'verified_response_count':0}),'coverage':coverage,'long_document_audit':long_document_audit,'render':rendered,'source_extraction_warnings':doc.get('warnings',[]),
             'academic_quality':quality_report,
+            'source_evidence_archive':evidence_pack_audit['archive_path'],
+            'evidence_packaging':evidence_pack_audit,
             'institution_requirements_verified':False,
             'institution_requirements_user_supplied':bool(profile.get('institution_rules_applied',False)),
             'paper_type':profile.get('paper_type'),
